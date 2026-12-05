@@ -849,34 +849,8 @@ private fun FloatingCandyFantasyOverlay(
         )
     }
 
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-
-        // 1. Soft glowing magic sparkles gently floating upward
-        for (i in 0 until 16) {
-            val seed = i * 1.37f
-            val baseX = ((i * 67 + 23) % 100) / 100f * w
-            val driftX = sin((phase + seed).toDouble()).toFloat() * 14f
-            val verticalProgress = ((phase / (2f * PI.toFloat())) + i * 0.0625f) % 1f
-            val y = h * (1f - verticalProgress)
-            val radius = (3.5f + (i % 4) * 1.8f)
-            val sparkleAlpha = (sin(verticalProgress * PI).toFloat() * 0.65f).coerceIn(0f, 0.7f)
-            val color = if (i % 2 == 0) CaramelGold else Color(0xFFFFB8E6)
-
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color.White.copy(alpha = sparkleAlpha), color.copy(alpha = sparkleAlpha * 0.5f), Color.Transparent),
-                    center = Offset(baseX + driftX, y),
-                    radius = radius * 3.2f
-                ),
-                radius = radius * 3.2f,
-                center = Offset(baseX + driftX, y)
-            )
-        }
-
-        // 2. Six floating glossy candies positioned gracefully around perimeter margins
-        val anchors = arrayOf(
+    val anchors = remember {
+        arrayOf(
             Offset(0.08f, 0.22f),
             Offset(0.92f, 0.24f),
             Offset(0.07f, 0.56f),
@@ -884,12 +858,43 @@ private fun FloatingCandyFantasyOverlay(
             Offset(0.11f, 0.80f),
             Offset(0.89f, 0.79f)
         )
+    }
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+
+        // 1. Soft glowing magic sparkles gently floating upward (allocation-free)
+        for (i in 0 until 14) {
+            val seed = i * 1.37f
+            val baseX = ((i * 67 + 23) % 100) / 100f * w
+            val driftX = sin((phase + seed).toDouble()).toFloat() * 14f
+            val verticalProgress = ((phase / (2f * PI.toFloat())) + i * 0.0714f) % 1f
+            val y = h * (1f - verticalProgress)
+            val radius = 3.2f + (i % 3) * 1.6f
+            val sparkleAlpha = (sin(verticalProgress * PI).toFloat() * 0.65f).coerceIn(0f, 0.7f)
+            val glowColor = if (i % 2 == 0) CaramelGold else Color(0xFFFFB8E6)
+            val pos = Offset(baseX + driftX, y)
+
+            drawCircle(
+                color = glowColor.copy(alpha = sparkleAlpha * 0.28f),
+                radius = radius * 2.6f,
+                center = pos
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = sparkleAlpha),
+                radius = radius,
+                center = pos
+            )
+        }
+
+        // 2. Six floating glossy candies positioned gracefully around perimeter margins
         for (i in anchors.indices) {
-            val bobY = sin((phase + i * 1.1f).toDouble()).toFloat() * 14f
-            val swayX = cos((phase * 0.7f + i * 0.9f).toDouble()).toFloat() * 6f
+            val bobY = sin((phase + i * 1.1f).toDouble()).toFloat() * 12f
+            val swayX = cos((phase * 0.7f + i * 0.9f).toDouble()).toFloat() * 5f
             val cx = anchors[i].x * w + swayX
             val cy = anchors[i].y * h + bobY
-            val r = 18f + (i % 3) * 4f
+            val r = 17f + (i % 3) * 3.5f
             drawFloatingCandyGem(
                 center = Offset(cx, cy),
                 radius = r,
@@ -906,21 +911,11 @@ private fun DrawScope.drawFloatingCandyGem(
     color: Color,
     isStar: Boolean
 ) {
-    // Soft glowing aura behind floating candy
+    // Soft halo ring behind floating candy (fast flat alpha layers)
     drawCircle(
-        brush = Brush.radialGradient(
-            listOf(color.copy(alpha = 0.42f), Color.Transparent),
-            center = center,
-            radius = radius * 1.8f
-        ),
-        radius = radius * 1.8f,
+        color = color.copy(alpha = 0.22f),
+        radius = radius * 1.55f,
         center = center
-    )
-
-    val fill = Brush.radialGradient(
-        listOf(Color.White.copy(alpha = 0.9f), color.copy(alpha = 0.88f), BerryPlumMid.copy(alpha = 0.85f)),
-        center = Offset(center.x - radius * 0.3f, center.y - radius * 0.3f),
-        radius = radius * 1.35f
     )
 
     if (isStar) {
@@ -934,15 +929,15 @@ private fun DrawScope.drawFloatingCandyGem(
             if (k == 0) path.moveTo(x, y) else path.lineTo(x, y)
         }
         path.close()
-        drawPath(path, brush = fill)
+        drawPath(path, color = color.copy(alpha = 0.90f))
     } else {
-        drawCircle(brush = fill, radius = radius * 0.92f, center = center)
+        drawCircle(color = color.copy(alpha = 0.90f), radius = radius * 0.92f, center = center)
     }
 
     // Crisp glossy highlight dot
     drawCircle(
-        color = Color.White.copy(alpha = 0.75f),
-        radius = radius * 0.24f,
+        color = Color.White.copy(alpha = 0.78f),
+        radius = radius * 0.26f,
         center = Offset(center.x - radius * 0.28f, center.y - radius * 0.30f)
     )
 }

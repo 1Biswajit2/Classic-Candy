@@ -30,6 +30,7 @@ import com.example.game.save.SaveManager
 import com.example.game.updates.ContentUpdateManager
 import com.example.game.updates.UpdateCheckResult
 import com.example.game.updates.UpdateManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -101,12 +103,12 @@ data class ClassicCandyUiState(
 
 class ClassicCandyViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val levelRepository = LevelRepository()
-    private val saveManager = SaveManager(File(application.filesDir, "saves"))
+    private val levelRepository by lazy { LevelRepository() }
+    private val saveManager by lazy { SaveManager(File(application.filesDir, "saves")) }
     private val dailyRewardManager = DailyRewardManager()
     private val boardEngine = BoardEngine()
-    private val updateManager = UpdateManager(cacheDir = File(application.cacheDir, "updates"))
-    private val contentUpdateManager = ContentUpdateManager(levelRepository, updateManager)
+    private val updateManager by lazy { UpdateManager(cacheDir = File(application.cacheDir, "updates")) }
+    private val contentUpdateManager by lazy { ContentUpdateManager(levelRepository, updateManager) }
     private val audioManager = AudioManager()
 
     // Guarantees no two board operations ever execute simultaneously
@@ -118,63 +120,71 @@ class ClassicCandyViewModel(application: Application) : AndroidViewModel(applica
         Array(BoardEngine.DEFAULT_ROWS) { arrayOfNulls(BoardEngine.DEFAULT_COLS) }
 
     private var periodicUpdateJob: Job? = null
+    private var debouncedSaveJob: Job? = null
 
     private val _uiState = MutableStateFlow(ClassicCandyUiState())
     val uiState: StateFlow<ClassicCandyUiState> = _uiState.asStateFlow()
 
     init {
-        initializeApp()
+        initializeAppAsync()
     }
 
-    private fun initializeApp() {
-        val levels = levelRepository.getAllLevels()
-        val report = levelRepository.validationReport
-        if (!report.isValid) {
-            ErrorHandler.reportError(
-                category = "LevelValidator",
-                message = "Level validation errors: ${report.errors.firstOrNull()}",
-                severity = ErrorSeverity.CRITICAL
-            )
-        }
-
-        val outcome = saveManager.load()
-        val loadedSave = when (outcome) {
-            is SaveLoadOutcome.Loaded -> outcome.data
-            is SaveLoadOutcome.RecoveredFromBackup -> {
-                _uiState.update { it.copy(toastMessage = outcome.reason) }
-                outcome.data
-            }
-            is SaveLoadOutcome.CreatedFresh -> outcome.data
-        }
-
-        audioManager.configure(
-            soundEnabled = loadedSave.soundEnabled,
-            musicEnabled = loadedSave.musicEnabled,
-            musicVolume = loadedSave.musicVolume,
-            soundVolume = loadedSave.soundVolume
-        )
-
-        _uiState.update {
-            it.copy(
-                saveData = loadedSave,
-                allLevels = levels,
-                levelsValidatedCount = report.totalLevelsChecked,
-                allLevelsValid = report.isValid,
-                canClaimDailyReward = dailyRewardManager.canClaimToday(loadedSave.dailyRewardState),
-                activeDailyRewardDay = dailyRewardManager.getActiveRewardDay(loadedSave.dailyRewardState),
-                hasBackup = saveManager.hasBackupAvailable()
-            )
-        }
-
-        // Observe centralized error records
+    private fun initializeAppAsync() {
+        // Observe centralized error records immediately
         viewModelScope.launch {
             ErrorHandler.records.collect { records ->
                 _uiState.update { it.copy(diagnosticRecords = records) }
             }
         }
 
-        // Non-blocking startup update check + battery-conscious periodic check (every 30 mins)
-        checkForUpdatesSilently()
+        // Perform level generation/validation, Moshi JSON load, and disk I/O off the main thread
+        // so MainActivity renders its first frame immediately with zero SurfaceSyncGroup stalls.
+        viewModelScope.launch(Dispatchers.IO) {
+            val levels = levelRepository.getAllLevels()
+            val report = levelRepository.validationReport
+            if (!report.isValid) {
+                ErrorHandler.reportError(
+                    category = "LevelValidator",
+                    message = "Level validation errors: ${report.errors.firstOrNull()}",
+                    severity = ErrorSeverity.CRITICAL
+                )
+            }
+
+            val outcome = saveManager.load()
+            val recoveryToast = (outcome as? SaveLoadOutcome.RecoveredFromBackup)?.reason
+            val loadedSave = when (outcome) {
+                is SaveLoadOutcome.Loaded -> outcome.data
+                is SaveLoadOutcome.RecoveredFromBackup -> outcome.data
+                is SaveLoadOutcome.CreatedFresh -> outcome.data
+            }
+            val backupExists = saveManager.hasBackupAvailable()
+
+            _uiState.update {
+                it.copy(
+                    saveData = loadedSave,
+                    allLevels = levels,
+                    levelsValidatedCount = report.totalLevelsChecked,
+                    allLevelsValid = report.isValid,
+                    canClaimDailyReward = dailyRewardManager.canClaimToday(loadedSave.dailyRewardState),
+                    activeDailyRewardDay = dailyRewardManager.getActiveRewardDay(loadedSave.dailyRewardState),
+                    hasBackup = backupExists,
+                    toastMessage = recoveryToast ?: it.toastMessage
+                )
+            }
+
+            // Start audio smoothly after initial frame settles
+            delay(200L)
+            audioManager.configure(
+                soundEnabled = loadedSave.soundEnabled,
+                musicEnabled = loadedSave.musicEnabled,
+                musicVolume = loadedSave.musicVolume,
+                soundVolume = loadedSave.soundVolume
+            )
+
+            // Non-blocking startup update check + battery-conscious periodic check
+            checkForUpdatesSilently()
+        }
+
         periodicUpdateJob = viewModelScope.launch {
             while (true) {
                 delay(30L * 60L * 1000L)
@@ -910,13 +920,13 @@ class ClassicCandyViewModel(application: Application) : AndroidViewModel(applica
     fun setMusicVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
         audioManager.setMusicVolume(clamped)
-        persistSave(_uiState.value.saveData.copy(musicVolume = clamped))
+        persistSaveDebounced(_uiState.value.saveData.copy(musicVolume = clamped))
     }
 
     fun setSoundVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
         audioManager.setSoundVolume(clamped)
-        persistSave(_uiState.value.saveData.copy(soundVolume = clamped))
+        persistSaveDebounced(_uiState.value.saveData.copy(soundVolume = clamped))
     }
 
     fun previewSoundEffect() {
@@ -929,35 +939,41 @@ class ClassicCandyViewModel(application: Application) : AndroidViewModel(applica
 
     fun createManualBackup() {
         audioManager.playButtonClick()
-        val ok = saveManager.createManualBackup(_uiState.value.saveData)
-        _uiState.update {
-            it.copy(
-                hasBackup = saveManager.hasBackupAvailable(),
-                toastMessage = if (ok) "Backup snapshot saved securely!" else "Failed to create backup."
-            )
+        val snapshot = _uiState.value.saveData
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = saveManager.createManualBackup(snapshot)
+            val hasBak = saveManager.hasBackupAvailable()
+            _uiState.update {
+                it.copy(
+                    hasBackup = hasBak,
+                    toastMessage = if (ok) "Backup snapshot saved securely!" else "Failed to create backup."
+                )
+            }
         }
     }
 
     fun restoreFromBackup() {
         audioManager.playButtonClick()
-        val restored = saveManager.restoreManualBackup()
-        if (restored != null) {
-            audioManager.configure(
-                soundEnabled = restored.soundEnabled,
-                musicEnabled = restored.musicEnabled,
-                musicVolume = restored.musicVolume,
-                soundVolume = restored.soundVolume
-            )
-            _uiState.update {
-                it.copy(
-                    saveData = restored,
-                    canClaimDailyReward = dailyRewardManager.canClaimToday(restored.dailyRewardState),
-                    activeDailyRewardDay = dailyRewardManager.getActiveRewardDay(restored.dailyRewardState),
-                    toastMessage = "Progress restored from backup (Level ${restored.unlockedLevel}, ${restored.totalCoins} coins)!"
+        viewModelScope.launch(Dispatchers.IO) {
+            val restored = saveManager.restoreManualBackup()
+            if (restored != null) {
+                audioManager.configure(
+                    soundEnabled = restored.soundEnabled,
+                    musicEnabled = restored.musicEnabled,
+                    musicVolume = restored.musicVolume,
+                    soundVolume = restored.soundVolume
                 )
+                _uiState.update {
+                    it.copy(
+                        saveData = restored,
+                        canClaimDailyReward = dailyRewardManager.canClaimToday(restored.dailyRewardState),
+                        activeDailyRewardDay = dailyRewardManager.getActiveRewardDay(restored.dailyRewardState),
+                        toastMessage = "Progress restored from backup (Level ${restored.unlockedLevel}, ${restored.totalCoins} coins)!"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(toastMessage = "No valid backup file found to restore.") }
             }
-        } else {
-            _uiState.update { it.copy(toastMessage = "No valid backup file found to restore.") }
         }
     }
 
@@ -1012,13 +1028,32 @@ class ClassicCandyViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun persistSave(updated: PlayerSaveData) {
-        val saved = saveManager.save(updated)
-        _uiState.update {
-            it.copy(
-                saveData = updated,
-                hasBackup = saveManager.hasBackupAvailable(),
-                toastMessage = if (!saved) "Warning: could not persist save file." else it.toastMessage
-            )
+        _uiState.update { it.copy(saveData = updated) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = saveManager.save(updated)
+            val hasBak = saveManager.hasBackupAvailable()
+            _uiState.update {
+                it.copy(
+                    hasBackup = hasBak,
+                    toastMessage = if (!saved) "Warning: could not persist save file." else it.toastMessage
+                )
+            }
+        }
+    }
+
+    private fun persistSaveDebounced(updated: PlayerSaveData) {
+        _uiState.update { it.copy(saveData = updated) }
+        debouncedSaveJob?.cancel()
+        debouncedSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(250L)
+            val saved = saveManager.save(updated)
+            val hasBak = saveManager.hasBackupAvailable()
+            _uiState.update {
+                it.copy(
+                    hasBackup = hasBak,
+                    toastMessage = if (!saved) "Warning: could not persist save file." else it.toastMessage
+                )
+            }
         }
     }
 
