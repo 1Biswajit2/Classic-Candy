@@ -1,0 +1,6 @@
+{
+  "name": "Classic Candy",
+  "description": "Original 8x8 Match-3 candy puzzle game with 500 validated levels, special candies, boosters, daily rewards, atomic save recovery, and update management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
